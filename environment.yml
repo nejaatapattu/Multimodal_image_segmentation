@@ -1,0 +1,12 @@
+name: 7643-project
+channels:
+  - pytorch
+
+dependencies:
+  - python=3.11
+  - pip
+
+  - pip:
+    - timm==0.9.16
+    - torch==2.2.0
+    - torchvision==0.17.0
