@@ -1,10 +1,26 @@
-# 7643-Project
+# Multimodal Image Segmentation
 
-## How to Run
+Cross-modal semantic segmentation on KITTI-360 using RGB images and optional LiDAR point clouds. The main model is a CMFFN-style encoder-decoder network with RGB feature extraction, point-cloud feature extraction, cross-modal fusion, and a SegFormer-style decoder for 19-class semantic segmentation.
 
-### 1. Set up the environment
+## Repository Contents
 
-On the cluster, we used a local Python `venv` rather than a Conda environment. `module load anaconda3` is only used to provide a working Python interpreter for creating the virtual environment.
+```text
+.
+|-- train.py                         # Training, validation, metrics, and checkpointing
+|-- models/                          # CMFFN encoder, RGB/LiDAR encoders, fusion block, decoder
+|-- datasets/kitti360_dataset.py      # KITTI-360 RGB + LiDAR + semantic label loader
+|-- distort_images.py                 # Optional image distortion/occlusion augmentation generator
+|-- WGAN.py                           # WGAN-GP experiment for synthetic image generation
+|-- Example Distortions/              # Example augmented images
+|-- submit_train.slurm                # SLURM training job
+|-- submit_val.slurm                  # SLURM evaluation job
+|-- download_data.sh                  # KITTI-360 image download helper
+`-- datasets/download_*               # Additional KITTI-360 download helpers
+```
+
+## Environment
+
+The project was developed with Python 3.11, PyTorch 2.2.0, and torchvision 0.17.0. On the cluster, we used a local virtual environment; `module load anaconda3` was only used to provide a Python interpreter.
 
 ```bash
 module load anaconda3
@@ -14,16 +30,24 @@ pip install --upgrade pip
 pip install torch==2.2.0 torchvision==0.17.0 timm==0.9.16 matplotlib pillow numpy==1.26.4
 ```
 
-If you already have the environment, activate it with:
+`numpy==1.26.4` is recommended because this setup was tested with PyTorch 2.2.0 and NumPy 1.x.
+
+You can also start from the included Conda environment file:
 
 ```bash
-source venv/bin/activate
+conda env create -f environment.yml
+conda activate 7643-project
 ```
 
-`numpy==1.26.4` is important here because `torch==2.2.0` was not working correctly with NumPy 2.x in this project setup.
-### 2. Put the KITTI-360 data in the expected location
+If you use `distort_images.py`, install its extra dependencies:
 
-The training script loads data from `datasets/KITTI-360` by default. The dataset loader expects this structure:
+```bash
+pip install opencv-python albumentations imagecorruptions
+```
+
+## Dataset
+
+The training script expects KITTI-360 under `datasets/KITTI-360` by default.
 
 ```text
 datasets/KITTI-360/
@@ -39,109 +63,132 @@ datasets/KITTI-360/
       velodyne_points/data/*.bin
 ```
 
-This repo includes helper download scripts under `datasets/`:
+The loader keeps frames that have RGB images, semantic masks, and Velodyne files. It maps KITTI-360/Cityscapes-style semantic IDs into 19 training classes and uses an 80/20 split over the labeled frames.
+
+Download helper scripts are included:
 
 ```bash
 bash datasets/download_2d_perspective/download_2d_perspective.sh
 bash datasets/download_3d_velodyne.sh
 ```
 
-### 3. Train locally
+Semantic labels must also be available under `datasets/KITTI-360/data_2d_semantics/train`.
 
-From the repo root, run:
+## Training
+
+Run RGB-only training:
 
 ```bash
 ./venv/bin/python train.py
 ```
 
-This starts training on the `train` split and evaluates on the `val` split after each epoch.
-
-To enable the LiDAR branch and cross-modal fusion, run:
+Run RGB + LiDAR training with cross-modal fusion:
 
 ```bash
 ./venv/bin/python train.py --use-lidar
 ```
 
-### 4. Run evaluation only
+Useful options:
 
-To evaluate a saved checkpoint without training:
+```bash
+./venv/bin/python train.py \
+  --use-lidar \
+  --epochs 40 \
+  --batch-size 1 \
+  --grad-accum-steps 2 \
+  --num-workers 8 \
+  --amp \
+  --log-every 50 \
+  --val-every 5 \
+  --save-every 2
+```
+
+Resume from a full training checkpoint:
+
+```bash
+./venv/bin/python train.py --use-lidar --resume-from latest_cmffn_checkpoint.pth
+```
+
+## Evaluation
+
+Evaluate a saved model or full training checkpoint:
 
 ```bash
 ./venv/bin/python train.py --eval-only --checkpoint best_cmffn_kitti360.pth
 ```
 
-You can replace `best_cmffn_kitti360.pth` with any saved model or training checkpoint path.
-
-To evaluate a LiDAR-enabled checkpoint, include `--use-lidar`:
+For LiDAR-enabled checkpoints, include `--use-lidar`:
 
 ```bash
 ./venv/bin/python train.py --eval-only --use-lidar --checkpoint <checkpoint>.pth
 ```
 
-### 5. Run on SLURM
+Evaluation reports validation loss, mIoU, pixel accuracy, mean class accuracy, and frequency-weighted IoU. It also writes `per_class_iou_final.png`.
 
-This repo already includes submit scripts for training and validation:
+## SLURM
+
+Training and validation job scripts are included:
 
 ```bash
 sbatch submit_train.slurm
 sbatch submit_val.slurm
 ```
 
-`submit_train.slurm` runs:
+`submit_train.slurm` trains the LiDAR-enabled model with mixed precision, gradient accumulation, optional augmented images, and automatic resume from `cmffn_checkpoint_epoch_030.pth` or `latest_cmffn_checkpoint.pth` if either file exists.
+
+## Augmented Images
+
+`distort_images.py` can generate camera-corruption variants such as random blocks, edge occlusion, dirt spots, blur, and glare.
 
 ```bash
-./venv/bin/python train.py
+export KITTI360_DATASET=datasets/KITTI-360
+./venv/bin/python distort_images.py
 ```
 
-`submit_val.slurm` runs:
+This writes images to `augmented_output/`. Use them during training with:
 
 ```bash
-./venv/bin/python train.py --eval-only --checkpoint best_cmffn_kitti360.pth
+./venv/bin/python train.py \
+  --use-lidar \
+  --augmented-image-dir augmented_output \
+  --augmented-image-prob 1.0
 ```
 
-### 6. Checkpoints and outputs
+The dataset loader supports either flat augmented filenames like `augmented_output/0000000000_glare.png` or a mirrored KITTI-style directory structure.
 
-Training saves:
+## Checkpoints and Outputs
+
+Training writes:
 
 - `best_cmffn_kitti360.pth`: weights-only checkpoint for the best validation model
-- `latest_cmffn_checkpoint.pth`: full rolling checkpoint with model, optimizer, epoch, and metric history
 - `best_cmffn_checkpoint.pth`: full checkpoint for the best validation model
+- `latest_cmffn_checkpoint.pth`: rolling full checkpoint with model, optimizer, scaler, epoch, and metric history
+- `cmffn_checkpoint_epoch_XXX.pth`: numbered checkpoints based on `--save-every`
 
-Evaluation/training also saves:
+Training/evaluation also writes:
 
-- `per_class_iou_final.png`: final per-class IoU plot
-- `miou_vs_epoch.png`: validation mIoU vs epoch curve
+- `per_class_iou_final.png`: per-class IoU bar chart
+- `miou_vs_epoch.png`: validation mIoU curve after training
 
-## Model Architecture
+Large `.pth` files are configured for Git LFS. The checkpoint files are not included in this GitHub repository because the local folder only contained LFS pointer files, not the actual model-weight objects.
 
-The model implements a cross-modal filtering fusion network (CMFFN) inspired by: https://www.sciencedirect.com/science/article/pii/S0921889024002847?ref=pdf_download&fr=RR-2&rr=9d9c172e2aced6c0 (Zhang et al., Robotics and Autonomous Systems 186, 2025).
+## Model
 
-The architecture consists of a encoder-decoder structure. It takes both RGB images and LiDAR pointclouds as input.
+The model is inspired by CMFFN: cross-modal filtering fusion for RGB and LiDAR semantic segmentation. The implemented pipeline is:
 
-### Encoder
-The encoder consistes of dual stream branches with 4 stages of modal feautre extraction branches and 4 cross-modal fusion stages in series.
-The RGB pipeline follows a pyramid feature extraction structure. It uses the SefFormer backbone structure from: 
-The pointcloud feature extraction pipeline employes decreasing point cloud quatification.
+1. RGB encoder extracts multi-scale image features.
+2. Point-cloud encoder samples fixed-size LiDAR point sets and projects them into feature stages.
+3. CMSSF fusion blocks combine RGB and LiDAR features when `--use-lidar` is enabled.
+4. A SegFormer-style decoder upsamples fused features into 19 semantic classes.
 
-### Decoder
+The implementation uses cross-entropy loss with ignore index `255`, AdamW optimization, polynomial learning-rate decay, optional CUDA AMP, and KITTI-360 semantic label remapping.
 
-### Datasets 
-RGB images = Perspective Images for Train & Val (128G)
+## Metrics
 
-Semantic segmentation labels = Semantics of Left Perspective Camera (1.8G)
+Because this is semantic segmentation, evaluation focuses on segmentation metrics:
 
-Lidar = Raw Velodyne Scans (119G)
-
-## Evaluation
-
-Because this project is training a 19-class semantic segmentation model, the most useful evaluation metrics are segmentation metrics rather than detection metrics like mAP.
-
-- Mean Intersection over Union (mIoU): primary metric for semantic segmentation; averages overlap quality across all classes.
-- Per-class IoU: shows which categories are doing well or poorly, which matters on imbalanced datasets like KITTI-360.
-- Pixel Accuracy: percentage of correctly classified pixels overall.
-- Mean Class Accuracy (mAcc): averages per-class accuracy so large classes do not dominate the score.
-- Frequency-Weighted IoU (fwIoU): IoU weighted by class frequency for a dataset-level view.
-
-Suggested image text:
-
-We evaluate this semantic segmentation model using Mean Intersection over Union (mIoU), Per-class IoU, Pixel Accuracy, Mean Class Accuracy (mAcc), and Frequency-Weighted IoU (fwIoU). These metrics measure overall overlap quality, class-balanced performance, and dataset-level segmentation accuracy.
+- Mean Intersection over Union (mIoU)
+- Per-class IoU
+- Pixel Accuracy
+- Mean Class Accuracy (mAcc)
+- Frequency-Weighted IoU (fwIoU)
